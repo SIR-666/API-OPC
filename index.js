@@ -1,158 +1,252 @@
 const express = require('express');
 const { OPCUAClient, AttributeIds, resolveNodeId } = require("node-opcua");
+const cors = require('cors');
+const sql = require('mssql');
+const { itemsToRead } = require('./opcItems');
+const { itemsToReadFill_E } = require('./opcItemsFill_E');
+const { itemsToReadScap_E } = require('./opcItems_Scap_E');
 
 const app = express();
+
+app.use(cors());
 const port = 5000;
+
+// MSSQL configuration
+const config = {
+    user: 'SIR',
+    password: '@Greenfields01',
+    server: '10.24.7.110',
+    database: 'OPC_DATA',
+    options: {
+        encrypt: false,
+        enableArithAbort: true
+    }
+};
+
+// Store previous values for comparison
+// Store previous values for comparison
+let previousValues = {};
+let latestOpcData = [];  // Store the latest fetched OPC data
+
+//------------------------------------
+let previousValues_FillE = {};
+let latestOpcData_FillE = [];
+
+let previousValues_ScapE = {};
+let latestOpcData_ScapE = [];
+
+async function insertDataToMssql(item, value, machinename) {
+    try {
+        const pool = await sql.connect(config);
+        // const existingQuery = `
+        //     SELECT TOP 1 * FROM Error_Machine 
+        //     WHERE Machine_Tag = '${item}' ORDER BY Timestamp DESC
+        // `;
+        // const result = await pool.request().query(existingQuery);
+
+
+        const query = `
+                EXEC InsertErrorAndHistorical @MachineTag = '${item}', @Value = '${value}', @Machine = '${machinename}';
+            `;
+        await pool.request().query(query);
+
+
+    } catch (err) {
+        //console.error(`Error inserting into database: ${err.message}`);
+    }
+}
+
+async function insertDataToMssqlDummy(item, value, machinename) {
+    try {
+        const pool = await sql.connect(config);
+        // const existingQuery = `
+        //     SELECT TOP 1 * FROM Error_Machine 
+        //     WHERE Machine_Tag = '${item}' ORDER BY Timestamp DESC
+        // `;
+        // const result = await pool.request().query(existingQuery);
+
+
+        const query = `
+        INSERT INTO Data_Dummy (Machine_Tag, Value, Timestamp, Machinetype) 
+        VALUES ('${item}', '${value}', GETDATE(), '${machinename}');
+        `;
+        await pool.request().query(query);
+
+
+    } catch (err) {
+        //console.error(`Error inserting into database: ${err.message}`);
+    }
+}
+
+async function insertDataToMssql_FillE(item, value, machinename) {
+    try {
+        const pool = await sql.connect(config);
+
+        // Query untuk mendapatkan nilai terakhir dari Error_Machine untuk kedua Machine_Tag yang diperlukan
+        const existingQuery = `
+            WITH LatestErrors AS (
+                SELECT TOP 1 *
+                FROM Error_Machine
+                WHERE Machine_Tag = 'AB_Network_04.Filling PE.TProductionInterrupted'
+                ORDER BY Timestamp DESC
+
+                UNION ALL
+
+                SELECT TOP 1 *
+                FROM Error_Machine
+                WHERE Machine_Tag = 'AB_Network_04.Filling PE.TManualStop'
+                ORDER BY Timestamp DESC
+            )
+
+            SELECT *
+            FROM LatestErrors
+            ORDER BY Timestamp DESC;
+        `;
+        const result = await pool.request().query(existingQuery);
+
+        // Jika nilai dari item adalah false dan dua nilai terakhir adalah false
+        if (value === true) {
+            const lastRecord = result.recordset[0];
+
+            // Pastikan kedua Machine_Tag memiliki nilai false
+            if (lastRecord.Value === true || result.recordset[1].Value === true) {
+
+                const query = `
+                    EXEC InsertErrorAndHistorical @MachineTag = '${item}', @Value = '${value}', @Machine = '${machinename}';
+                `;
+                await pool.request().query(query);
+                //console.log(`Inserted ${item} with value ${value} into database.`);
+            } else {
+                //console.log(`Conditions not met for inserting ${item} - not inserted.`);
+            }
+        }
+        else if (value === false) {
+            const query = `
+                    EXEC InsertErrorAndHistorical @MachineTag = '${item}', @Value = '${value}', @Machine = '${machinename}';
+                `;
+            await pool.request().query(query);
+            //console.log(`Inserted ${item} with value ${value} into database.`);
+        }
+        else {
+            //console.log(`Value is not false or no records found for the required Machine_Tags - not inserted.`);
+        }
+    } catch (err) {
+        //console.error(`Error inserting into database: ${err.message}`);
+    }
+}
+
+let session;
+let client;
+
+async function connectClient() {
+    client = OPCUAClient.create({ endpointMustExist: false });
+    await client.connect(opcUrl);
+    console.log("OPC UA client connected.");
+    session = await client.createSession();
+    console.log("Session created.");
+}
 
 // OPC UA connection details
 const opcUrl = "opc.tcp://10.24.7.203:49320";
-const itemsToRead = [
-"AB_Network_02.Packing PB.bFL_AirPressureLow",
-"AB_Network_02.Packing PB.bFL_AuxMCB_IsOpen",
-"AB_Network_02.Packing PB.bFL_BoxAtInfeedCollatorJammed",
-"AB_Network_02.Packing PB.bFL_BoxAtPusherAtStation2",
-"AB_Network_02.Packing PB.bFL_BoxAtPusherQueueJammed",
-"AB_Network_02.Packing PB.bFL_BufferConveyorFeedbackError",
-"AB_Network_02.Packing PB.bFL_DoorSwitch_IsOpen",
-"AB_Network_02.Packing PB.bFL_EmergencyStop_IsOpen",
-"AB_Network_02.Packing PB.bFL_ErrorVacuumCartonWhenOff",
-"AB_Network_02.Packing PB.bFL_ErrorVacuumCartonWhenOn",
-"AB_Network_02.Packing PB.bFL_HotmeltFaulted",
-"AB_Network_02.Packing PB.bFL_HotmeltNotReady",
-"AB_Network_02.Packing PB.bFL_InfeedBackConveyorFeedbackError",
-"AB_Network_02.Packing PB.bFL_InfeedConveyorFeedbackError",
-"AB_Network_02.Packing PB.bFL_PneuBackErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuBackErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuBottomWingCloseLeftErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuBottomWingCloseLeftErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuBottomWingCloseRightErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuBottomWingCloseRightErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuBottomWingOpenLeftErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuBottomWingOpenLeftErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuBottomWingOpenRightErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuBottomWingOpenRightErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuBridgeErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuBridgeErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuBufferSeparatorErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuBufferSeparatorErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuCartonPickErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuCartonPickErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuClampFrontErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuClampFrontErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuClampingErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuClampingErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuClampRearErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuClampRearErrorRet",
-//"AB_Micro_Network_02.Cheese A.Status_Pasteurize",
-//"AB_Micro_Network_02.Cheese A.Temp_Pasteurize",
-//"AB_Network_02.Packing PB.START_Fault",
-//"AB_Network_02.Packing PB.Conv1Error",
-//"AB_Network_02.Packing PB.Conv2Error",
-//"NET1_MBTCP.Filling PA.LastActiveAlarmMessage",
-//"NET1_MBTCP.Filling PA.Machine_Status",
-//"NET1_MBTCP.Filling PA.Alarm_ActiveStopReason"
-"AB_Network_02.Packing PB.bFL_PneuClampRearErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuFrontGripLeftErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuFrontGripLeftErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuFrontGripRightErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuFrontGripRightErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuGuideBridgeErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuGuideBridgeErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuGuideInfeedErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuGuideInfeedErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuHolderErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuMagazineErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuMagazineErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuQueueSeparatorErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuQueueSeparatorErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuQueueStopperErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuQueueStopperErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuSideWingBottomErrorAdv_L",
-"AB_Network_02.Packing PB.bFL_PneuSideWingBottomErrorAdv_R",
-"AB_Network_02.Packing PB.bFL_PneuSideWingBottomErrorRet_L",
-"AB_Network_02.Packing PB.bFL_PneuSideWingBottomErrorRet_R",
-"AB_Network_02.Packing PB.bFL_PneuSideWingTopErrorAdv_L",
-"AB_Network_02.Packing PB.bFL_PneuSideWingTopErrorRet_L",
-"AB_Network_02.Packing PB.bFL_PneuStopperInfeedErrorRet",
-"AB_Network_02.Packing PB.bFL_PneuStopperInfeedErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuTopWingCloseErrorAdv",
-"AB_Network_02.Packing PB.bFL_PneuTopWingCloseErrorRet",
-"AB_Network_02.Packing PB.bFL_QueueConveyorFeedbackError",
-"AB_Network_02.Packing PB.bFL_SideWingBottomLeftErrorAdv",
-"AB_Network_02.Packing PB.bFL_SideWingBottomRightErrorAdv",
-"AB_Network_02.Packing PB.bFL_SolenoidDoorLock_IsOpen",
-"AB_Network_02.Packing PB.CLEAR_Fault",
-"AB_Network_02.Packing PB.Drive_Fault",
-"AB_Network_02.Packing PB.HardwareOverTravelNegative",
-"AB_Network_02.Packing PB.InstError_Fault",
-"AB_Network_02.Packing PB.NotReady_Fault",
-"AB_Network_02.Packing PB.Out_StopperRejectWeigher",
-"AB_Network_02.Packing PB.RESET_Fault",
-"AB_Network_02.Packing PB.Soft_Over_Torque_Limit",
-"AB_Network_02.Packing PB.START_Fault",
-"AB_Network_02.Packing PB.STOP_Fault",
-"AB_Network_02.Packing PB.Machine Mode Operator",
-"AB_Network_02.Packing PB.Machine Mode Program",
-"AB_Network_02.Packing PB.Machine State Aborted",
-"AB_Network_02.Packing PB.Machine State Aborting",
-"AB_Network_02.Packing PB.Machine State Clearing",
-"AB_Network_02.Packing PB.Machine State Idle",
-"AB_Network_02.Packing PB.Machine State Resetting",
-"AB_Network_02.Packing PB.Machine State Running",
-"AB_Network_02.Packing PB.Machine State Starting",
-"AB_Network_02.Packing PB.Machine State Stopped",
-"AB_Network_02.Packing PB.Machine State Stopping",
-"AB_Network_02.Packing PB.Hours Meter"
-];
 
-// Function to fetch OPC UA data
+const TIMEOUT_DURATION = 5000; // 5 seconds
+// Modified fetchOpcData function
 async function fetchOpcData() {
-    const client = OPCUAClient.create({ endpointMustExist: false });
-    const results = [];
+    if (!session) {
+        console.log("No active session. Attempting to reconnect.");
+        try {
+            await connectClient();
+        } catch (err) {
+            console.error(`Failed to reconnect: ${err.message}`);
+            return; // Stop fetching if unable to connect
+        }
+    }
 
-    try {
-        // Connect to OPC UA server
-        await client.connect(opcUrl);
-        console.log("OPC UA client connected.");
+    let currentOpcData = [];
+    let currentOpcDataFill_E = [];
 
-        const session = await client.createSession();
-        console.log("Session created.");
+    for (const item of itemsToReadFill_E) {
+        try {
+            const nodeId = resolveNodeId(`ns=2;s=${item}`);
+            const dataValue = await session.read({ nodeId, attributeId: AttributeIds.Value });
+            const currentValue = dataValue.value.value;
+            //console.log(dataValue);
+            // Split the string by the dot (.)
+            const parts = item.split('.');
+            const machinename = parts[1];
+            if (previousValues[item] != currentValue) {
+                await insertDataToMssqlDummy(item, currentValue, machinename); // Insert 
+            }
 
-        // Fetch OPC data
-        for (const item of itemsToRead) {
-            try {
-                const nodeId = resolveNodeId(`ns=2;s=${item}`);
-                const dataValue = await session.read({ nodeId, attributeId: AttributeIds.Value });
-                results.push({ item, value: dataValue.value.value });
-            } catch (err) {
+            currentOpcDataFill_E.push({ item, value: currentValue });
+            previousValues[item] = currentValue; // Update previous value
+        } catch (err) {
+            if (err.message === 'Operation timed out') {
+                console.warn(`Skipped item ${item}: Reading timed out.`);
+            } else if (err.message.includes('Session not active')) {
+                console.error("Session is no longer active, reconnecting...");
+                session = null; // Mark session as inactive
+                await client.disconnect(); // Optionally disconnect if needed
+            } else {
                 console.error(`Error reading ${item}: ${err.message}`);
-                results.push({ item, error: err.message });
             }
         }
-
-        // Close session and disconnect client
-        await session.close();
-        console.log("Session closed.");
-    } catch (err) {
-        console.error(`Error: ${err.message}`);
-        results.push({ error: err.message });
-    } finally {
-        await client.disconnect();
-        console.log("OPC UA client disconnected.");
     }
 
-    return results;
+    for (const item of itemsToRead) {
+        try {
+            const nodeId = resolveNodeId(`ns=2;s=${item}`);
+            const dataValue = await session.read({ nodeId, attributeId: AttributeIds.Value });
+            const currentValue = dataValue.value.value;
+
+            // Split the string by the dot (.)
+            const parts = item.split('.');
+            const machinename = parts[1];
+            if (previousValues[item] != currentValue) {
+                await insertDataToMssql(item, currentValue, machinename); // Insert 
+            }
+
+            currentOpcData.push({ item, value: currentValue });
+            previousValues[item] = currentValue; // Update previous value
+        } catch (err) {
+            if (err.message === 'Operation timed out') {
+                console.warn(`Skipped item ${item}: Reading timed out.`);
+            } else if (err.message.includes('Session not active')) {
+                console.error("Session is no longer active, reconnecting...");
+                session = null; // Mark session as inactive
+                await client.disconnect(); // Optionally disconnect if needed
+            } else {
+                console.error(`Error reading ${item}: ${err.message}`);
+            }
+        }
+    }
+
+    // if (session) {
+    //     await session.close();
+    //     console.log("Session closed.");
+    // }
+}
+// Schedule the OPC data fetching every 5 seconds
+setInterval(fetchOpcData, 3000); // 5000 ms = 5 seconds
+
+
+async function start() {
+    await connectClient();
+    setInterval(fetchOpcData, 5000); // Start fetching OPC data every 5 seconds
 }
 
-// API endpoint to get OPC UA data
-app.get('/api/opc-data', async (req, res) => {
-    try {
-        const opcData = await fetchOpcData();
-        res.json({ success: true, data: opcData });
-    } catch (error) {
-        res.status(500).json({ success: false, message: 'Error fetching OPC UA data', error: error.message });
-    }
+start().catch(err => console.error(`Error starting OPC UA client: ${err.message}`));
+
+// Ensure proper cleanup on exit
+process.on('SIGINT', async () => {
+    if (session) await session.close();
+    await client.disconnect();
+    console.log("OPC UA client disconnected.");
+    process.exit();
 });
+
+
+// Endpoint to get OPC UA data
 
 app.listen(port, () => {
     console.log(`Server running on http://localhost:${port}`);
